@@ -68,9 +68,27 @@ class Connection {
   }
 
   configure(config: TabConfig) {
-    if (this.#config) return;
+    if (!this.#config) {
+      this.#config = config;
+      void this.#connect();
+      return;
+    }
+    // A live socket is never disturbed by another tab.
+    if (this.#state === "open") return;
+    // The worker outlives the tab that started it, so while it is not connected it takes the
+    // address the newest page brings. On 1 Dec 2026 a tab left open across the agent service's
+    // move to another region kept every later tab dialing the old address ("Reconnecting").
+    const moved = config.wsUrl !== this.#config.wsUrl || config.ticketUrl !== this.#config.ticketUrl;
     this.#config = config;
-    void this.#connect();
+    if (this.#state === "closed") {
+      // Signed out earlier: a page that loads again brings a session.
+      this.#backoff = 250;
+      void this.#connect();
+    } else if (moved) {
+      this.#backoff = 250;
+      // A socket still dialing the old address gives way; its retry dials the new one.
+      if (this.#socket && this.#socket.readyState !== WebSocket.OPEN) this.#socket.close();
+    }
   }
 
   /** A ticket, asked of a tab (its fetch refreshes the host session), or fetched here when no tab answers. */
