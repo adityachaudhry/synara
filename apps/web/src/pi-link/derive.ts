@@ -122,6 +122,15 @@ function messageText(content: unknown): string {
     .join("");
 }
 
+/**
+ * An automatic resume after the output cap: a Pi user entry the agent service adds for the model only,
+ * wrapped in `<glasswing_resume>` (glasswing-ai-2 `services/agent/src/runtime/resume.ts`). It is not a
+ * message and does not start a turn: the answer it resumes reads as one.
+ */
+export function isResumeEntry(entry: { kind?: unknown; model?: ReadonlyArray<unknown> }): boolean {
+  return entry.kind === "pi.user" && /^\s*<glasswing_resume\b/u.test(messageText(record(entry.model?.[0])?.content));
+}
+
 /** Strips the author line Glasswing prepends to a person's message for the model. */
 function stripAuthorContext(text: string): string {
   return text.replace(/^<glasswing_message_author[\s\S]*?<\/glasswing_message_author>\s*/u, "");
@@ -259,7 +268,7 @@ export function deriveThread(input: DeriveInput): OrchestrationThread {
     const at = str(data?.at) ?? iso(first?.timestamp, lastAt);
     lastAt = at;
     if (midTurn) {
-      const standalone = entry.kind === "glasswing.input" || entry.kind === "pi.user" || entry.kind === "glasswing.message" || entry.kind === "glasswing.note" || (entry.kind === "pi.assistant" && str(data?.messageId) !== undefined);
+      const standalone = entry.kind === "glasswing.input" || (entry.kind === "pi.user" && !isResumeEntry(entry)) || entry.kind === "glasswing.message" || entry.kind === "glasswing.note" || (entry.kind === "pi.assistant" && str(data?.messageId) !== undefined);
       if (!standalone) continue;
       midTurn = false;
     }
@@ -285,6 +294,7 @@ export function deriveThread(input: DeriveInput): OrchestrationThread {
         break;
       }
       case "pi.user": {
+        if (isResumeEntry(entry)) break;
         const id = `entry-${entry.id}`;
         messages.push({
           id: id as never, role: "user", text: stripAuthorContext(messageText(first?.content)),
@@ -455,11 +465,14 @@ export function deriveThread(input: DeriveInput): OrchestrationThread {
   if (run) activities.push(...runActivities(run, info.threadId));
 
   const failure = !running ? live?.runFailure : undefined;
+  // A turn Pi settled as answered that the agent service then failed (a reply still cut off at the
+  // output cap after its automatic resumes): the thread row holds the error.
+  const rowError = !running && !failure && row?.status === "error" ? (row.lastError ?? "The last answer failed.") : null;
   const lastTurn = turns.at(-1);
   const latestTurn: OrchestrationLatestTurn | null = lastTurn
     ? ({
         turnId: lastTurn.turnId as never,
-        state: running ? "running" : failure ? (failure.reason === "aborted" ? "interrupted" : "error") : "completed",
+        state: running ? "running" : failure ? (failure.reason === "aborted" ? "interrupted" : "error") : rowError ? "error" : "completed",
         requestedAt: lastTurn.requestedAt,
         startedAt: lastTurn.startedAt,
         completedAt: running ? null : (lastTurn.endedAt ?? lastTurn.segments.at(-1)?.endedAt ?? lastTurn.requestedAt),
@@ -469,7 +482,7 @@ export function deriveThread(input: DeriveInput): OrchestrationThread {
       ? ({ turnId: row.latestTurn.turnId as never, state: row.latestTurn.state, requestedAt: row.latestTurn.requestedAt, startedAt: row.latestTurn.requestedAt, completedAt: row.latestTurn.completedAt ?? null, assistantMessageId: null } as OrchestrationLatestTurn)
       : null;
 
-  const lastError = failure && failure.reason !== "aborted" ? (failure.detail ?? `The answer stopped (${failure.reason}).`) : null;
+  const lastError = failure && failure.reason !== "aborted" ? (failure.detail ?? `The answer stopped (${failure.reason}).`) : rowError;
   const session: OrchestrationSession = {
     threadId: info.threadId as never,
     status: (running ? "running" : lastError ? "error" : "ready") as never,
