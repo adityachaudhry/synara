@@ -16,6 +16,7 @@ import {
   deriveShellThread,
   deriveThread,
   infoFromRow,
+  isResumeEntry,
   type ConversationView,
   type LiveState,
   type PiEntry,
@@ -563,7 +564,8 @@ async function loadHistory(replica: ThreadReplica, hasEarlier: boolean) {
     let merged = await replica.transcript.loadEarlier(NO_CONTEXT);
     // Up to what the store keeps, and always back to the newest turn's start (a long diligence step
     // can run past it), which the transcript leaves out until it is loaded.
-    const startsTurn = (item: (typeof merged.items)[number]) => item.kind === "entry" && TURN_STARTS.has(String((item.entry as { kind?: unknown }).kind));
+    const startsTurn = (item: (typeof merged.items)[number]) =>
+      item.kind === "entry" && TURN_STARTS.has(String((item.entry as { kind?: unknown }).kind)) && !isResumeEntry(item.entry as PiEntry);
     while (
       merged.items.some((item) => item.kind === "earlier") &&
       (merged.items.length < HISTORY_TARGET || (!merged.items.some(startsTurn) && merged.items.length < HISTORY_CEILING))
