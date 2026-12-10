@@ -122,6 +122,24 @@ function messageText(content: unknown): string {
     .join("");
 }
 
+/**
+ * An automatic resume after the output cap: a Pi user entry the agent service adds for the model only,
+ * wrapped in `<glasswing_resume>` (glasswing-ai-2 `services/agent/src/runtime/resume.ts`). It is not a
+ * message and does not start a turn: the answer it resumes reads as one.
+ */
+export function isResumeEntry(entry: { kind?: unknown; model?: ReadonlyArray<unknown> }): boolean {
+  return entry.kind === "pi.user" && /^\s*<glasswing_resume\b/u.test(messageText(record(entry.model?.[0])?.content));
+}
+
+/**
+ * Joins an answer cut off at the output cap to the text its resume wrote. The model continues mid-sentence
+ * without the space the cut token would have carried, so a space goes between two words.
+ */
+function joinCut(before: string, after: string): string {
+  if (!before || !after || /\s$/u.test(before) || /^[\s.,;:!?)\]}'"\u2019\u201d]/u.test(after)) return before + after;
+  return `${before} ${after}`;
+}
+
 /** Strips the author line Glasswing prepends to a person's message for the model. */
 function stripAuthorContext(text: string): string {
   return text.replace(/^<glasswing_message_author[\s\S]*?<\/glasswing_message_author>\s*/u, "");
@@ -246,6 +264,10 @@ export function deriveThread(input: DeriveInput): OrchestrationThread {
   let midTurn = input.hasEarlier === true;
   let lastAt = info.createdAt;
   let lastEntryId = 0;
+  // An answer cut off mid-text at the output cap, and the segment its resume continues: the resumed
+  // response's text joins that segment and its reasoning stays out, so the answer reads as one.
+  let cutSegment: Turn["segments"][number] | undefined;
+  let resumeJoin: Turn["segments"][number] | undefined;
 
   const startTurn = (turnId: string, at: string) => {
     current = { turnId, requestedAt: at, startedAt: at, completedAt: null, assistantId: `assistant:${turnId}`, segments: [], streaming: false };
@@ -259,7 +281,7 @@ export function deriveThread(input: DeriveInput): OrchestrationThread {
     const at = str(data?.at) ?? iso(first?.timestamp, lastAt);
     lastAt = at;
     if (midTurn) {
-      const standalone = entry.kind === "glasswing.input" || entry.kind === "pi.user" || entry.kind === "glasswing.message" || entry.kind === "glasswing.note" || (entry.kind === "pi.assistant" && str(data?.messageId) !== undefined);
+      const standalone = entry.kind === "glasswing.input" || (entry.kind === "pi.user" && !isResumeEntry(entry)) || entry.kind === "glasswing.message" || entry.kind === "glasswing.note" || (entry.kind === "pi.assistant" && str(data?.messageId) !== undefined);
       if (!standalone) continue;
       midTurn = false;
     }
@@ -285,6 +307,11 @@ export function deriveThread(input: DeriveInput): OrchestrationThread {
         break;
       }
       case "pi.user": {
+        if (isResumeEntry(entry)) {
+          resumeJoin = cutSegment;
+          cutSegment = undefined;
+          break;
+        }
         const id = `entry-${entry.id}`;
         messages.push({
           id: id as never, role: "user", text: stripAuthorContext(messageText(first?.content)),
@@ -349,8 +376,21 @@ export function deriveThread(input: DeriveInput): OrchestrationThread {
         // A reply from the model we switched away from (Claude is back): a later switch shows again.
         if (shownSwitch?.from && `${first?.provider}/${first?.model}` === shownSwitch.from) shownSwitch = undefined;
         let slot = 0;
+        let join = resumeJoin;
+        resumeJoin = undefined;
+        let lastPart: "text" | "other" | undefined;
         for (const part of responseParts(first?.content, first?.provider)) {
           const sequence = seqOf(entry.id, slot++);
+          if (join && part.kind === "reasoning") continue;
+          if (join && part.kind === "text") {
+            join.text = joinCut(join.text, part.text);
+            join.endedAt = endedAt;
+            join = undefined;
+            lastPart = "text";
+            continue;
+          }
+          join = undefined;
+          lastPart = part.kind === "text" ? "text" : "other";
           if (part.kind === "text") {
             turn.segments.push({ sequence, startedAt: at, endedAt, text: part.text });
             turn.firstAssistantAt ??= at;
@@ -362,6 +402,7 @@ export function deriveThread(input: DeriveInput): OrchestrationThread {
           }
         }
         if (first?.stopReason === "error" && first.errorMessage) turn.completedAt = at;
+        cutSegment = first?.stopReason === "length" && lastPart === "text" ? turn.segments.at(-1) : undefined;
         break;
       }
       case "pi.tool-result": {
@@ -399,8 +440,16 @@ export function deriveThread(input: DeriveInput): OrchestrationThread {
     const at = iso(partial?.timestamp, lastAt);
     const parts = responseParts(partial?.content, partial?.provider);
     let slot = 0;
+    let join = resumeJoin;
     parts.forEach((part, index) => {
       const sequence = seqOf(lastEntryId + 1, slot++);
+      if (join && part.kind === "reasoning") return;
+      if (join && part.kind === "text") {
+        join.text = joinCut(join.text, part.text);
+        join = undefined;
+        return;
+      }
+      join = undefined;
       if (part.kind === "text") {
         turn.segments.push({ sequence, startedAt: at, endedAt: new Date().toISOString(), text: part.text });
         turn.firstAssistantAt ??= at;
@@ -455,11 +504,14 @@ export function deriveThread(input: DeriveInput): OrchestrationThread {
   if (run) activities.push(...runActivities(run, info.threadId));
 
   const failure = !running ? live?.runFailure : undefined;
+  // A turn Pi settled as answered that the agent service then failed (a reply still cut off at the
+  // output cap after its automatic resumes): the thread row holds the error.
+  const rowError = !running && !failure && row?.status === "error" ? (row.lastError ?? "The last answer failed.") : null;
   const lastTurn = turns.at(-1);
   const latestTurn: OrchestrationLatestTurn | null = lastTurn
     ? ({
         turnId: lastTurn.turnId as never,
-        state: running ? "running" : failure ? (failure.reason === "aborted" ? "interrupted" : "error") : "completed",
+        state: running ? "running" : failure ? (failure.reason === "aborted" ? "interrupted" : "error") : rowError ? "error" : "completed",
         requestedAt: lastTurn.requestedAt,
         startedAt: lastTurn.startedAt,
         completedAt: running ? null : (lastTurn.endedAt ?? lastTurn.segments.at(-1)?.endedAt ?? lastTurn.requestedAt),
@@ -469,7 +521,7 @@ export function deriveThread(input: DeriveInput): OrchestrationThread {
       ? ({ turnId: row.latestTurn.turnId as never, state: row.latestTurn.state, requestedAt: row.latestTurn.requestedAt, startedAt: row.latestTurn.requestedAt, completedAt: row.latestTurn.completedAt ?? null, assistantMessageId: null } as OrchestrationLatestTurn)
       : null;
 
-  const lastError = failure && failure.reason !== "aborted" ? (failure.detail ?? `The answer stopped (${failure.reason}).`) : null;
+  const lastError = failure && failure.reason !== "aborted" ? (failure.detail ?? `The answer stopped (${failure.reason}).`) : rowError;
   const session: OrchestrationSession = {
     threadId: info.threadId as never,
     status: (running ? "running" : lastError ? "error" : "ready") as never,
